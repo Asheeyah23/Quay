@@ -8,6 +8,7 @@ import {
   type CannotReceiveReason,
   canTransition,
   isQuoteExpired,
+  linkRefundSummary,
   QuoteExpiredError,
   normalizeAmount,
   refundableAmount,
@@ -2079,8 +2080,47 @@ export class LinkService {
       },
       status === "confirmed" ? "refund confirmed on the ledger" : `refund failed: ${failureReason}`,
     );
-    // TODO(4.61): emit the link.refunded / refund.failed webhook here once the
-    // 4.61 webhook hook lands on dev.
+    await this.fireRefundWebhook({ ...refund, status, failureReason }, log);
+  }
+
+  /**
+   * `link.refunded` / `refund.failed` (issue 4.61). Only `settleRefund` calls
+   * this, after its conditional transition out of `submitted` succeeded, so
+   * each fires at most once per refund, across overlapping ticks and restarts.
+   * An unsigned refund that expires never gets here. The payload's `txHash`
+   * stays the payment's; the refund's own hash is `refundTxHash`.
+   */
+  private async fireRefundWebhook(refund: Refund, log: Logger): Promise<void> {
+    try {
+      const link = await this.deps.links.findById(refund.linkId);
+      if (!link) return;
+      const common = { refundId: refund.id, refundAmount: refund.amount };
+      if (refund.status === "failed") {
+        await this.fireWebhook(link, "refund.failed", { ...common, reason: refund.failureReason });
+        return;
+      }
+      const summary = linkRefundSummary(
+        await this.deps.links.listPaymentsForLink(link.id),
+        await this.deps.refunds!.listByLink(link.id),
+      );
+      await this.fireWebhook(link, "link.refunded", {
+        ...common,
+        refundTxHash: refund.txHash ?? refund.unsignedTxHash,
+        refundDestination: refund.destinationMuxedId
+          ? muxedFor(refund.destination, refund.destinationMuxedId)
+          : refund.destination,
+        paymentTxHash: refund.paymentTxHash,
+        refundedTotal: summary.refundedAmount,
+        fullyRefunded: summary.fullyRefunded,
+      });
+    } catch (err) {
+      // The refund is settled either way; a webhook that cannot be queued must
+      // not make the settlement look like it failed.
+      log.error(
+        { event: "refund.webhook.failed", refundId: refund.id, linkId: refund.linkId, error: String(err) },
+        "could not queue the refund webhook",
+      );
+    }
   }
 
   /** One link's share of {@link pollCashOuts}. Returns early rather than `continue`. */
