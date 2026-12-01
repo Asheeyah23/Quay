@@ -154,6 +154,9 @@ docs:check-env-docs` keeps it in step with the code.
 
 ### Changed
 
+- `PATH_PAYMENTS_MAX_PRICE_IMPACT_BPS` is now enforced: `GET /links/:id/pay-options`
+  leaves out paths on a market too thin for the amount, and answers
+  `"reason": "no_path"` when none survives (issue 2.18).
 - **Uptime checks and `pnpm e2e:live` now default to mainnet only.** Testnet is
   checked only when `UPTIME_TESTNET_API_URL` (or `UPTIME_API_URL`) is set, the
   README badges read the mainnet checks, and a cold API gets one 60 s retry.
