@@ -6,8 +6,10 @@ import {
   cashOutQuoteQuerySchema,
   transferSentSchema,
   submitPaymentSchema,
+  linkRefundSummary,
   submitRefundSchema,
   OffRampDisabledError,
+  type LinkPaymentRecord,
   type PaymentLink,
 } from "@checkout/core";
 import type { Container } from "../services/container";
@@ -29,6 +31,29 @@ const prepareRefundSchema = z
     memoType: z.enum(["text", "id", "hash"]).optional(),
   })
   .strict();
+
+/** The refund-facing shape of a recorded payment. Legacy rows have no operation id. */
+function toRefundPaymentView(payment: LinkPaymentRecord) {
+  return {
+    linkId: payment.linkId,
+    txHash: payment.txHash,
+    operationId: payment.operationId || null,
+    payer: payment.payer,
+    amount: payment.amount,
+    asset: payment.asset,
+    ledger: payment.ledger || null,
+    createdAt: payment.createdAt,
+  };
+}
+
+async function refundSummaryFor(c: Container, linkId: string) {
+  const [payments, refunds] = await Promise.all([
+    c.links.listPaymentsForLink(linkId),
+    // Through the service, which releases expired unsigned refunds first.
+    c.service.listLinkRefunds(linkId),
+  ]);
+  return linkRefundSummary(payments, refunds);
+}
 
 export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Hono<{ Variables: AuthVariables }> {
   const app = new Hono<{ Variables: AuthVariables }>();
@@ -79,9 +104,20 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
   // `link.created` events symmetrically, the same way POST /:id/cash-out
   // includes linkId in every route-level line.)
 
-  // List the seller's links.
+  // List the seller's links. Paid links carry their refund totals when refunds
+  // are enabled, so the payments list can hide Refund once nothing is left
+  // (issue 5.44) without a request per row.
   app.get("/", auth, async (ctx) => {
-    return ctx.json({ links: await c.service.listLinks(ctx.get("seller").id) });
+    const links = await c.service.listLinks(ctx.get("seller").id);
+    if (!env.refundsEnabled) return ctx.json({ links });
+    const withRefunds = await Promise.all(
+      links.map(async (link) =>
+        link.paidAmount
+          ? { ...link, refundSummary: await refundSummaryFor(c, link.id) }
+          : link,
+      ),
+    );
+    return ctx.json({ links: withRefunds });
   });
 
   const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -413,18 +449,60 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
     // SEP-24 `incomplete` reads as "waiting on you" in the UI, while the
     // mapped offrampStatus stays `pending`.
     const offrampExternalStatus = await c.service.getOffRampExternalStatus(result.link);
+    const refundData = await (async () => {
+      if (!env.refundsEnabled || !result.link.paidAmount) return {};
+      const [payments, refunds] = await Promise.all([
+        c.links.listPaymentsForLink(result.link.id),
+        c.service.listLinkRefunds(result.link.id),
+      ]);
+      return {
+        payments: payments.map(toRefundPaymentView),
+        refundSummary: linkRefundSummary(payments, refunds),
+      };
+    })();
     return ctx.json({
       link: result.link,
       request: result.request,
       deliveries,
       offrampExternalStatus,
       offrampPoll,
+      ...refundData,
     });
   });
 
   // Every refund route mounts this first (issue 8.29): 501 while
   // REFUNDS_ENABLED is off, before asking who is calling.
   const refundsFlag = refundsGate(env.refundsEnabled);
+
+  // The payments a refund is made against (issue 4.58 / 5.44). Seller-only and
+  // gated exactly like the refund preflight: a refund names one of these rows.
+  app.get("/:id/payments", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
+    const linkId = ctx.req.param("id");
+    const existing = await c.service.getLink(linkId);
+    if (!existing) return ctx.json({ error: "not_found" }, 404);
+    if (existing.link.sellerId !== ctx.get("seller").id) {
+      // 404, not 403: confirming the id would leak another seller's link.
+      return ctx.json({ error: "not_found" }, 404);
+    }
+    const payments = await c.links.listPaymentsForLink(linkId);
+    return ctx.json({ payments: payments.map(toRefundPaymentView) });
+  });
+
+  // Refund status for the seller's sheet and confirmation poll (issue 5.45).
+  app.get("/:id/refunds", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
+    const linkId = ctx.req.param("id");
+    const existing = await c.service.getLink(linkId);
+    if (!existing) return ctx.json({ error: "not_found" }, 404);
+    if (existing.link.sellerId !== ctx.get("seller").id) {
+      return ctx.json({ error: "not_found" }, 404);
+    }
+    const [payments, refunds] = await Promise.all([
+      c.links.listPaymentsForLink(linkId),
+      c.service.listLinkRefunds(linkId),
+    ]);
+    return ctx.json({ refunds, summary: linkRefundSummary(payments, refunds) });
+  });
+
 
   // Refund destination preflight (issue 4.63 / #534). Seller-only, same
   // ownership rule as cash-out: 404, not 403, when the link is missing or

@@ -2569,6 +2569,13 @@ export class LinkService {
     return current;
   }
 
+  /** A link's refunds, newest first, with the expired unsigned ones released. */
+  async listLinkRefunds(linkId: string, now = Date.now()): Promise<Refund[]> {
+    const refunds = this.deps.refunds;
+    if (!refunds) return [];
+    return this.expireStaleRefunds(await refunds.listByLink(linkId), now);
+  }
+
   /** One payment's refunds, with the expired unsigned ones released. */
   async expireUnsignedRefunds(paymentTxHash: string, paymentOperationId: string, now = Date.now()): Promise<Refund[]> {
     const refunds = this.deps.refunds;

@@ -412,6 +412,15 @@ describe("unsigned refunds expire on read (review of #606)", () => {
     }
   });
 
+  it("releases them when the link's refunds are listed", async () => {
+    const { service } = await setup();
+    const first = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "10" }, NOW);
+
+    expect(await service.listLinkRefunds("lnk_1", expired)).toMatchObject([
+      { id: first.refundId, status: "failed", failureReason: "expired_unsigned" },
+    ]);
+  });
+
   it("refuses a transition the state machine does not allow", async () => {
     const { service, refunds } = await setup();
     const prepared = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "1" }, NOW);
