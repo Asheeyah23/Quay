@@ -41,7 +41,8 @@ export const ALL_SCOPES = [
   "webhooks:manage",
   "api-keys:manage",
   "offramp:initiate",
-  // Preparing a refund (issue 4.59) and its preflight (4.63). It moves money
+  // Preparing and submitting a refund (issues 4.59, 4.60) and its preflight
+  // (4.63). It moves money
   // out of the seller's wallet, so it is not in DEFAULT_SCOPES: sessions are
   // granted every scope, an API key must opt in.
   "refunds:initiate",

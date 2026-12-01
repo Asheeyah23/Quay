@@ -65,6 +65,10 @@ function fakeContainer(): Container {
       cancelLink: async () => ({ ...ownedLink, status: "cancelled" as const }),
       refundPreflight: async () => ({ ok: true as const, destination: "GBUYER", memoRequired: false }),
       prepareRefund: async () => PREPARED_REFUND,
+      submitRefund: async (_linkId: string, _refundId: string) => ({
+        refund: { id: "rfd_1", status: "submitted" } as any,
+        txHash: "tx_refund",
+      }),
       getCashOutTransfer: async (id: string) =>
         id === ownedLink.id
           ? {
@@ -348,6 +352,101 @@ describe("GET /links/:id/refunds/preflight", () => {
       reason: "no_trustline",
       message: "The buyer's account can't hold this asset. Ask them to add the required trustline or provide another address.",
     });
+  });
+});
+
+describe("POST /links/:id/refunds/:refundId/submit", () => {
+  afterEach(() => setRefunds(false));
+
+  const path = `/${ownedLink.id}/refunds/rfd_1/submit`;
+
+  function appFor(container = fakeContainer()) {
+    return { container, app: linkRoutes(container, async (_c, next) => next()) };
+  }
+
+  it("returns 501 refunds_disabled while the flag is off", async () => {
+    setRefunds(false);
+    const res = await appFor().app.request(path, { method: "POST", body: JSON.stringify({ signedXdr: "x" }) });
+    expect(res.status).toBe(501);
+    expect(await res.json()).toEqual({ error: "refunds_disabled" });
+  });
+
+  it("returns 401 when the caller is unauthenticated", async () => {
+    setRefunds(true);
+    const res = await appFor().app.request(path, { method: "POST", body: JSON.stringify({ signedXdr: "x" }) });
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 404 for another seller's link", async () => {
+    setRefunds(true);
+    const { container, app } = appFor();
+    const token = await tokenFor(container.auth.session, other.id);
+    const res = await app.request(path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ signedXdr: "x" }),
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "not_found" });
+  });
+
+  it("rejects a body without a signed XDR", async () => {
+    setRefunds(true);
+    const { container, app } = appFor();
+    const token = await tokenFor(container.auth.session, owner.id);
+    const res = await app.request(path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ signedXdr: "" }),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("passes the signed XDR to the service and returns its hash", async () => {
+    setRefunds(true);
+    const { container, app } = appFor();
+    const token = await tokenFor(container.auth.session, owner.id);
+    const res = await app.request(path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ signedXdr: "signed-xdr" }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ txHash: "tx_refund" });
+  });
+
+  it.each([
+    ["unknown", 202],
+    ["replayed", 200],
+  ] as const)("answers an %s outcome with %i", async (outcome, status) => {
+    setRefunds(true);
+    const container = fakeContainer();
+    (container.service as { submitRefund: unknown }).submitRefund = async () => ({ txHash: "tx_refund", outcome });
+    const { app } = appFor(container);
+    const token = await tokenFor(container.auth.session, owner.id);
+    const res = await app.request(path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ signedXdr: "signed-xdr" }),
+    });
+    expect(res.status).toBe(status);
+  });
+
+  it("passes a refusal on as a code with its details", async () => {
+    setRefunds(true);
+    const container = fakeContainer();
+    (container.service as { submitRefund: unknown }).submitRefund = async () => {
+      throw new HttpError(409, "payment_rejected", { reason: "insufficient_balance" });
+    };
+    const { app } = appFor(container);
+    const token = await tokenFor(container.auth.session, owner.id);
+    const res = await app.request(path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ signedXdr: "signed-xdr" }),
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "payment_rejected", reason: "insufficient_balance" });
   });
 });
 

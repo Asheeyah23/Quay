@@ -57,7 +57,7 @@ Privilege escalation is prevented: an API key can only mint keys whose scopes ar
 | `webhooks:manage` | Register, list, delete and rotate webhooks, and read or replay deliveries | every `/webhooks` route: `POST /webhooks`<br>`GET /webhooks`<br>`DELETE /webhooks/:id`<br>`POST /webhooks/:id/rotate-secret`<br>`GET /webhooks/:id/deliveries`<br>`POST /webhooks/deliveries/:id/replay` | Yes |
 | `api-keys:manage` | Create, list, and revoke API keys | `POST /api-keys`<br>`GET /api-keys`<br>`DELETE /api-keys/:id` | No (opt-in) |
 | `offramp:initiate` | Initiate off-ramp cash-out, submit transfers, manage KYC, and anchor sessions | `POST /links/:id/cash-out`<br>`GET /links/:id/cash-out/transfer`<br>`POST /links/:id/cash-out/transfer-sent`<br>every `/seller/kyc` route (`GET`/`PUT /seller/kyc`, `PUT /seller/kyc/files`, `/seller/kyc/disclosures`, `/seller/kyc/consent`, `/seller/kyc/prefill-consent`; the consent, prefill-consent, disclosure and file routes are additionally session-only)<br>`GET /seller/anchor-auth`<br>`POST /seller/anchor-auth/challenge`<br>`POST /seller/anchor-auth`<br>`DELETE /seller/anchor-auth` | No (opt-in) |
-| `refunds:initiate` | Prepare a refund of a payment for the seller's wallet to sign, and check where it would go | `GET /links/:id/refunds/preflight`<br>`POST /links/:id/refunds` | No (opt-in) |
+| `refunds:initiate` | Check where a refund would go, prepare it for the seller's wallet to sign, and submit the signed transaction | `GET /links/:id/refunds/preflight`<br>`POST /links/:id/refunds`<br>`POST /links/:id/refunds/:refundId/submit` | No (opt-in) |
 
 ## Conventions
 
@@ -266,6 +266,7 @@ prints it once (so the endpoint is never open by default, even locally).
 | `payments_matched_total` | `outcome` (`paid`, `underpaid`, `asset_mismatch`, `no_memo`, `unknown_reference`) |
 | `link_status_transitions_total` | `to` |
 | `wallet_submissions_total` | `outcome` (`submitted`, `invalid_xdr`, `rejected`) |
+| `refund_submissions_total` | `outcome` (`submitted`, `replayed`, `unknown`, `invalid_xdr`, `mismatch`, `expired`, `rejected`) — `unknown` is a submit Horizon gave no definite answer to |
 | `webhook_attempts_total` | `result` (`ok`, `error`) — every retry counts separately |
 | `anchor_calls_total` | `method` (`quote`~SEP-38, `initiate`/`status`~SEP-6), `status` (`ok`, `error`, `rejected`) |
 | `anchor_auth_required_total` | `route` (`kyc_get`, `kyc_put`, `quote`, `cash_out`, `poll`) — seller had no live anchor session (403 `anchor_auth_required`); `poll` counts one per poll tick of a blocked job. Not counted by the circuit breaker, so invisible in `anchor_calls_total` |

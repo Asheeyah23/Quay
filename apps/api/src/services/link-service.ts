@@ -34,10 +34,10 @@ import {
   type PaymentLink,
   type PaymentRequest,
   type OfframpRequirementTypes,
-  type RailPort,
   type Refund,
   type RefundMemoType,
   type RefundRepository,
+  type RailPort,
   type Seller,
   type SellerRepository,
   type WebhookRepository,
@@ -59,6 +59,7 @@ import {
 import {
   isNotFound,
   isRetryable,
+  muxedFor,
   quoteStrictReceive,
   priceImpactBps,
   filterByPriceImpact,
@@ -310,6 +311,108 @@ function refundPaymentMismatch(
   return refundMemoMatches(refund, tx) ? null : "memo";
 }
 
+export interface SubmittedRefund {
+  refund: Refund;
+  txHash: string;
+  /**
+   * `submitted`: Horizon took it. `replayed`: this exact transaction was
+   * already submitted. `unknown`: Horizon gave no definite answer, so it may
+   * still reach the ledger; it must not be refunded again.
+   */
+  outcome: "submitted" | "replayed" | "unknown";
+}
+
+/** Result codes that do not prove the transaction can never apply. */
+const INCONCLUSIVE_TX_CODES: ReadonlySet<string> = new Set([
+  // The sequence number is used. This very transaction may be what used it.
+  "tx_bad_seq",
+  "tx_internal_error",
+]);
+
+/**
+ * Horizon's result codes when it definitely rejected a submitted transaction,
+ * else null. Only a 400 that carries result codes is an answer about the
+ * transaction; a 504, a 503, a client timeout or a dropped connection are not,
+ * and the transaction may still be applied after them.
+ */
+export function definiteRejection(err: unknown): { transaction: string; operations: string[] } | null {
+  const response = (err as { response?: { status?: number; data?: unknown } } | undefined)?.response;
+  if (response?.status !== 400) return null;
+  const codes = (response.data as { extras?: { result_codes?: { transaction?: unknown; operations?: unknown } } })
+    ?.extras?.result_codes;
+  if (typeof codes?.transaction !== "string" || INCONCLUSIVE_TX_CODES.has(codes.transaction)) return null;
+  return {
+    transaction: codes.transaction,
+    operations: Array.isArray(codes.operations) ? codes.operations.filter((c) => typeof c === "string") : [],
+  };
+}
+
+/** The envelope the wallet handed back, refused when it is not a plain transaction. */
+function parseSignedRefund(signedXdr: string, networkPassphrase: string): Transaction {
+  let parsed: ReturnType<typeof TransactionBuilder.fromXDR>;
+  try {
+    parsed = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  } catch {
+    metrics.refundSubmissionsTotal.inc({ outcome: "invalid_xdr" });
+    throw new HttpError(400, "malformed_xdr");
+  }
+  if (!(parsed instanceof Transaction)) {
+    metrics.refundSubmissionsTotal.inc({ outcome: "invalid_xdr" });
+    throw new HttpError(400, "fee_bump_not_supported");
+  }
+  return parsed;
+}
+
+/** For a refund that is no longer `prepared`: the same transaction again is not an error. */
+function alreadyHandled(refund: Refund, hash: string): SubmittedRefund {
+  if ((refund.status === "submitted" || refund.status === "confirmed") && refund.txHash === hash) {
+    metrics.refundSubmissionsTotal.inc({ outcome: "replayed" });
+    return { refund, txHash: hash, outcome: "replayed" };
+  }
+  if (refund.status === "failed" && refund.failureReason === "expired_unsigned") {
+    metrics.refundSubmissionsTotal.inc({ outcome: "expired" });
+    throw new HttpError(409, "refund_expired");
+  }
+  throw new HttpError(409, "refund_not_prepared", {
+    status: refund.status,
+    ...(refund.failureReason ? { failureReason: refund.failureReason } : {}),
+  });
+}
+
+/** Throws unless `tx` is the transaction this refund was prepared as. */
+function assertPreparedRefund(tx: Transaction, refund: Refund, sellerWallet: string): void {
+  const refuse = (code: "invalid_operations" | "source_mismatch" | "transaction_mismatch", field: string): never => {
+    metrics.refundSubmissionsTotal.inc({ outcome: "mismatch" });
+    throw new HttpError(400, code, { field });
+  };
+
+  const [op, ...rest] = tx.operations;
+  if (!op || rest.length > 0 || op.type !== "payment") return refuse("invalid_operations", "operations");
+  // The money goes back out of the seller's wallet, and nothing about a refund
+  // moves value out of any other account.
+  if (op.source !== undefined && op.source !== tx.source) return refuse("source_mismatch", "operation source");
+  if (tx.source !== sellerWallet) return refuse("source_mismatch", "source");
+
+  const destination = refund.destinationMuxedId
+    ? muxedFor(refund.destination, refund.destinationMuxedId)
+    : refund.destination;
+  if (op.destination !== destination) return refuse("transaction_mismatch", "destination");
+  if (!assetEquals(assetRefOf(op.asset), refund.asset)) return refuse("transaction_mismatch", "asset");
+  // Stroops, never strings: "1" and "1.0000000" are the same amount.
+  if (toStroops(op.amount) !== toStroops(refund.amount)) return refuse("transaction_mismatch", "amount");
+  if (!signedMemoMatches(tx.memo, refund.memo, refund.memoType)) return refuse("transaction_mismatch", "memo");
+  if (tx.hash().toString("hex") !== refund.unsignedTxHash) return refuse("transaction_mismatch", "hash");
+}
+
+/** The stored memo in value and in type: a MEMO_ID "1" is not a MEMO_TEXT "1". */
+function signedMemoMatches(memo: Memo, value: string | null, type: RefundMemoType | null): boolean {
+  if (value === null || type === null) return memo.type === "none";
+  if (memo.type !== type || memo.value === null || memo.value === undefined) return false;
+  if (type === "hash") return Buffer.from(memo.value).toString("hex") === value;
+  if (type === "text") return Buffer.from(memo.value).toString("utf8") === value;
+  return String(memo.value) === value;
+}
+
 export interface LinkWithRequest {
   link: PaymentLink;
   request: PaymentRequest;
@@ -472,8 +575,8 @@ export class LinkService {
        * `resolveRefundDestination` takes the account itself.
        */
       loadRefundAccount?: (accountId: string) => Promise<RefundAccountSnapshot>;
-      /** Refunds against a link's payments (issues 4.58, 4.62). Without it
-       *  `prepareRefund` answers 501 and there is nothing to confirm. */
+      /** Refunds against a link's payments (issues 4.58–4.62). Without it the
+       *  refund methods answer 501 and there is nothing to confirm. */
       refunds?: RefundRepository;
       /** Horizon reads for confirming submitted refunds (issue #538). */
       horizon?: RefundHorizonLookup;
@@ -976,6 +1079,112 @@ export class LinkService {
       log.warn({ event: "payment.submit.failed", linkId: link.id, error: detail, reason }, "wallet submit rejected");
       throw new HttpError(409, "payment_rejected", { reason, detail });
     }
+  }
+
+  /**
+   * Relay the refund transaction the seller signed in their own wallet
+   * (issue 4.60).
+   *
+   * The browser signs the XDR 4.59 built and hands it back, so the envelope is
+   * attacker-controlled until proven otherwise. A transaction's hash covers
+   * everything but its signatures, so the signed envelope must hash to exactly
+   * the stored `unsignedTxHash`; the field checks before that name what
+   * differs and are a second line of defence.
+   *
+   * `failed` releases the amount to be refunded again, so getting it wrong pays
+   * a buyer twice. The order is therefore:
+   *
+   *  1. move `prepared` to `submitted`, storing the hash, conditionally. Of two
+   *     concurrent submits one wins and only that one calls Horizon; if this
+   *     write fails, nothing is sent;
+   *  2. call Horizon;
+   *  3. move to `failed` only when Horizon definitely rejected the transaction
+   *     (see `definiteRejection`). A timeout, a 5xx or a dropped connection
+   *     leaves it `submitted`, and the poller (2.15) settles it from the ledger.
+   *
+   * Success needs no further write, and nothing here marks the refund
+   * `confirmed`: that comes from the ledger.
+   */
+  async submitRefund(
+    linkId: string,
+    refundId: string,
+    signedXdr: string,
+    opts: ServiceCallOptions = {},
+    now = Date.now(),
+  ): Promise<SubmittedRefund> {
+    const log = opts.logger ?? this.deps.logger!;
+    const refunds = this.deps.refunds;
+    if (!refunds) throw new HttpError(501, "refunds_disabled");
+
+    const link = await this.deps.links.findById(linkId);
+    if (!link) throw new HttpError(404, "not_found");
+
+    const refund = await refunds.findById(refundId);
+    // An unknown id, a refund of a different link, and another seller's refund
+    // all read the same: the caller learns nothing about ids that are not
+    // theirs (issue #41).
+    if (!refund || refund.linkId !== link.id || refund.sellerId !== link.sellerId) {
+      throw new HttpError(404, "not_found");
+    }
+
+    const tx = parseSignedRefund(signedXdr, this.deps.stellar.networkPassphrase);
+    const hash = tx.hash().toString("hex");
+
+    const [current] = await this.expireStaleRefunds([refund], now);
+    if (current!.status !== "prepared") return alreadyHandled(current!, hash);
+
+    assertPreparedRefund(tx, refund, link.destination);
+
+    if (!(await refunds.transition(refund.id, "prepared", "submitted", { txHash: hash }))) {
+      return alreadyHandled((await refunds.findById(refund.id)) ?? refund, hash);
+    }
+    const submitted: Refund = { ...refund, status: "submitted", txHash: hash, updatedAt: now };
+
+    try {
+      await new Horizon.Server(this.deps.stellar.horizonUrl).submitTransaction(tx);
+    } catch (err) {
+      return this.refundSubmitFailed(submitted, hash, err, log);
+    }
+    metrics.refundSubmissionsTotal.inc({ outcome: "submitted" });
+    log.info(
+      { event: "refund.submitted", linkId: link.id, refundId: refund.id, txHash: hash },
+      "wallet-signed refund submitted",
+    );
+    return { refund: submitted, txHash: hash, outcome: "submitted" };
+  }
+
+  /** What to answer when Horizon did not accept the refund, or did not say. */
+  private async refundSubmitFailed(
+    refund: Refund,
+    txHash: string,
+    err: unknown,
+    log: Logger,
+  ): Promise<SubmittedRefund> {
+    const context = { linkId: refund.linkId, refundId: refund.id, txHash };
+    const resultCodes = definiteRejection(err);
+    if (!resultCodes) {
+      metrics.refundSubmissionsTotal.inc({ outcome: "unknown" });
+      log.warn(
+        { event: "refund.submit.unknown", ...context, error: err instanceof Error ? err.message : String(err) },
+        "no definite answer from Horizon; the refund stays submitted until the ledger settles it",
+      );
+      return { refund, txHash, outcome: "unknown" };
+    }
+
+    const reason = horizonPaymentReason(err);
+    metrics.refundSubmissionsTotal.inc({ outcome: "rejected" });
+    log.warn({ event: "refund.submit.failed", ...context, reason, resultCodes }, "wallet refund submit rejected");
+    try {
+      await this.settleRefund(refund, "failed", reason, log);
+    } catch (writeError) {
+      // The row stays `submitted` and keeps its amount reserved; the poller
+      // fails it once the ledger shows nothing.
+      log.error(
+        { event: "refund.submit.settle_failed", ...context, error: String(writeError) },
+        "could not record the rejection",
+      );
+    }
+    throw new HttpError(409, "payment_rejected", { reason, resultCodes });
   }
 
   /**

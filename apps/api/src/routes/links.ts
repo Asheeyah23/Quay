@@ -6,6 +6,7 @@ import {
   cashOutQuoteQuerySchema,
   transferSentSchema,
   submitPaymentSchema,
+  submitRefundSchema,
   OffRampDisabledError,
   type PaymentLink,
 } from "@checkout/core";
@@ -485,6 +486,41 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
       } catch (err) {
         if (err instanceof HttpError) {
           return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 422 | 501);
+        }
+        throw err;
+      }
+    },
+  );
+
+  // Relay the refund transaction the seller signed in their own wallet (issue
+  // 4.60). The service proves the envelope is exactly the transaction 4.59
+  // prepared before Horizon sees it. 202 means Horizon gave no definite answer:
+  // the refund stays `submitted` and the ledger decides.
+  app.post(
+    "/:id/refunds/:refundId/submit",
+    refundsFlag,
+    strictRateLimit,
+    auth,
+    requireScope("refunds:initiate"),
+    async (ctx) => {
+      const parsed = submitRefundSchema.safeParse(await safeJson(ctx));
+      if (!parsed.success) return ctx.json({ error: "invalid_body", issues: parsed.error.issues }, 400);
+      const linkId = ctx.req.param("id");
+      try {
+        // Ownership first: a link id alone must not let one seller submit a
+        // refund against another seller's link (issue #41).
+        const existing = await c.service.getLink(linkId);
+        if (!existing) return ctx.json({ error: "not_found" }, 404);
+        if (existing.link.sellerId !== ctx.get("seller").id) {
+          return ctx.json({ error: "not_found" }, 404);
+        }
+        const result = await c.service.submitRefund(linkId, ctx.req.param("refundId"), parsed.data.signedXdr, {
+          logger: getLogger(ctx),
+        });
+        return ctx.json(result, result.outcome === "unknown" ? 202 : 200);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return ctx.json({ error: err.message, ...(err.extra ?? {}) }, err.status as 400 | 404 | 409 | 501);
         }
         throw err;
       }
