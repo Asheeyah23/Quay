@@ -384,9 +384,8 @@ export const env = {
   // Seller-signed refunds (issue 8.29). Off unless explicitly switched on:
   // every refund is built and signed by the seller's own wallet, and a
   // half-built refund button on a live dashboard is a real-money risk. "1" or
-  // "true" is on; anything else, including unset, is off. The gate to mount
-  // with this value is refundsGate in middleware/refunds-gate.ts (the preflight
-  // route in routes/links.ts still uses its own stand-in with the same rule).
+  // "true" is on; anything else, including unset, is off. Refund routes mount
+  // refundsGate (middleware/refunds-gate.ts) with this value.
   // render.mainnet.yaml keeps it off until issue 5.46 passes on testnet.
   refundsEnabled: process.env.REFUNDS_ENABLED === "1" || process.env.REFUNDS_ENABLED === "true",
   // Optional comma-separated list of previous 32-byte hex keys used for decrypting
