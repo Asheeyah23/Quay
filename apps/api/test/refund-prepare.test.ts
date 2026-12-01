@@ -1,4 +1,4 @@
-import { CannotReceiveError, type Seller, type SellerRepository } from "@checkout/core";
+import { CannotReceiveError, type RefundRepository, type Seller, type SellerRepository } from "@checkout/core";
 import type { StellarConfig } from "@checkout/stellar";
 import { Memo, Networks, StrKey, TransactionBuilder, type Operation, type Transaction } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +9,8 @@ import {
   refundMemo,
   type RefundAccountSnapshot,
 } from "../src/services/link-service";
+import { bootstrap, createDb } from "../src/db/client";
+import { DrizzleRefundRepository } from "../src/repos/index";
 import {
   AlwaysAcceptedKyc,
   FakeLinkRepository,
@@ -62,6 +64,8 @@ async function setup(
     linkAsset?: { code: string; issuer: string | null };
     loadAccountSequence?: (accountId: string) => Promise<string>;
     withRefunds?: boolean;
+    payerMuxed?: string;
+    refundRepo?: RefundRepository;
   } = {},
 ) {
   const link = makeLink({
@@ -73,7 +77,7 @@ async function setup(
     status: "paid",
   });
   const links = new FakeLinkRepository([link]);
-  const refunds = new FakeRefundRepository();
+  const refunds = opts.refundRepo ?? new FakeRefundRepository();
   const loadAccountSequence = vi.fn(opts.loadAccountSequence ?? (async () => SEQUENCE));
   const service = new LinkService({
     links,
@@ -101,6 +105,7 @@ async function setup(
     txHash,
     operationId,
     payer,
+    payerMuxed: opts.payerMuxed ?? null,
     amount: "10",
     asset: opts.linkAsset ?? asset,
     ledger: 1,
@@ -165,11 +170,14 @@ describe("LinkService.prepareRefund (issue 4.59)", () => {
       paymentOperationId: operationId,
       destination: payer,
       destinationMuxedId: null,
-      memo: null,
-      memoType: null,
+      // The memo the transaction actually carries, and the hash of that
+      // transaction: submit and confirmation compare against these.
+      memo: "refund pl_abcdefghijkl",
+      memoType: "text",
       amount: "4.5",
       asset,
       status: "prepared",
+      unsignedTxHash: decode(prepared.xdr).hash().toString("hex"),
       txHash: null,
       failureReason: null,
       createdAt: NOW,
@@ -324,9 +332,97 @@ describe("LinkService.prepareRefund (issue 4.59)", () => {
   });
 });
 
+describe("what prepare stores (review of #606)", () => {
+  const muxedPayer = StrKey.encodeMed25519PublicKey(
+    Buffer.concat([Buffer.alloc(32, 1), Buffer.from([0, 0, 0, 0, 0, 0, 0x06, 0x65])]),
+  );
+
+  it("splits a muxed destination into the G-address and the id, and pays the M-address", async () => {
+    const { service, refunds } = await setup({ payerMuxed: muxedPayer });
+
+    const prepared = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "1" }, NOW);
+
+    expect((decode(prepared.xdr).operations[0] as Operation.Payment).destination).toBe(muxedPayer);
+    expect(await refunds.findById(prepared.refundId)).toMatchObject({ destination: payer, destinationMuxedId: "1637" });
+  });
+
+  it("stores an id memo without leading zeros and a hash memo as lowercase hex", async () => {
+    const { service, refunds } = await setup();
+
+    const id = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "1", memo: "007", memoType: "id" }, NOW);
+    expect(await refunds.findById(id.refundId)).toMatchObject({ memo: "7", memoType: "id" });
+    expect(decode(id.xdr).memo.value).toBe("7");
+
+    const hash = await service.prepareRefund(
+      "lnk_1",
+      { payment: PAYMENT, amount: "1", memo: "AB".repeat(32), memoType: "hash" },
+      NOW,
+    );
+    expect(await refunds.findById(hash.refundId)).toMatchObject({ memo: "ab".repeat(32), memoType: "hash" });
+    expect((decode(hash.xdr).memo.value as Buffer).toString("hex")).toBe("ab".repeat(32));
+  });
+
+  it("survives a round trip through the real claim, hash and muxed id included", async () => {
+    const { db, client } = createDb(":memory:");
+    await bootstrap(client);
+    const repo = new DrizzleRefundRepository(db);
+    const { service } = await setup({ payerMuxed: muxedPayer, refundRepo: repo });
+
+    const prepared = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "1" }, NOW);
+
+    expect(await repo.findById(prepared.refundId)).toMatchObject({
+      unsignedTxHash: decode(prepared.xdr).hash().toString("hex"),
+      destination: payer,
+      destinationMuxedId: "1637",
+      memo: "refund pl_abcdefghijkl",
+      memoType: "text",
+      status: "prepared",
+    });
+  });
+});
+
+describe("unsigned refunds expire on read (review of #606)", () => {
+  const expired = NOW + REFUND_TX_TIMEOUT_S * 1000;
+
+  it("releases the amount when the preflight reads the payment", async () => {
+    const { service, refunds } = await setup();
+    const first = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "10" }, NOW);
+
+    await service.refundPreflight("lnk_1", PAYMENT, "1", expired - 1000);
+    expect((await refunds.findById(first.refundId))?.status).toBe("prepared");
+
+    await service.refundPreflight("lnk_1", PAYMENT, "1", expired);
+    expect(await refunds.findById(first.refundId)).toMatchObject({ status: "failed", failureReason: "expired_unsigned" });
+  });
+
+  it("does not overwrite a submit that happened after the row was read", async () => {
+    const { db, client } = createDb(":memory:");
+    await bootstrap(client);
+    for (const repo of [new FakeRefundRepository(), new DrizzleRefundRepository(db)]) {
+      const { service } = await setup({ refundRepo: repo });
+      const prepared = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "10" }, NOW);
+      const stale = await repo.listByPayment(txHash, operationId);
+
+      // The submit wins the race between the read and the expiry write.
+      expect(await repo.transition(prepared.refundId, "prepared", "submitted", { txHash: "b".repeat(64) })).toBe(true);
+      const [after] = await service.expireStaleRefunds(stale, expired);
+
+      expect(after).toMatchObject({ status: "submitted", txHash: "b".repeat(64), failureReason: null });
+      expect(await repo.findById(prepared.refundId)).toMatchObject({ status: "submitted" });
+    }
+  });
+
+  it("refuses a transition the state machine does not allow", async () => {
+    const { service, refunds } = await setup();
+    const prepared = await service.prepareRefund("lnk_1", { payment: PAYMENT, amount: "1" }, NOW);
+    await expect(refunds.transition(prepared.refundId, "prepared", "confirmed")).rejects.toThrow(/Illegal refund/);
+  });
+});
+
 describe("refundMemo", () => {
   it("defaults to `refund <reference>`, never the bare reference, within the 28-byte limit", () => {
-    const memo = refundMemo({}, "pl_abcdefghijkl");
+    const { memo, value, type } = refundMemo({}, "pl_abcdefghijkl");
+    expect([value, type]).toEqual(["refund pl_abcdefghijkl", "text"]);
     expect(memo.type).toBe("text");
     expect(memo.value?.toString()).toBe("refund pl_abcdefghijkl");
     expect(memo.value?.toString()).not.toBe("pl_abcdefghijkl");
@@ -334,9 +430,9 @@ describe("refundMemo", () => {
   });
 
   it("uses the buyer's memo as text unless another type is named", () => {
-    expect(refundMemo({ memo: "deposit 1" }, "ref")).toEqual(Memo.text("deposit 1"));
-    expect(refundMemo({ memo: "12345", memoType: "id" }, "ref")).toEqual(Memo.id("12345"));
-    expect(refundMemo({ memo: "c".repeat(64), memoType: "hash" }, "ref")).toEqual(Memo.hash("c".repeat(64)));
+    expect(refundMemo({ memo: "deposit 1" }, "ref").memo).toEqual(Memo.text("deposit 1"));
+    expect(refundMemo({ memo: "12345", memoType: "id" }, "ref").memo).toEqual(Memo.id("12345"));
+    expect(refundMemo({ memo: "c".repeat(64), memoType: "hash" }, "ref").memo).toEqual(Memo.hash("c".repeat(64)));
   });
 
   it.each([
@@ -344,6 +440,8 @@ describe("refundMemo", () => {
     [{ memo: "not-a-number", memoType: "id" as const }, "an id that is not a number"],
     [{ memo: "abc", memoType: "hash" as const }, "a hash that is not 32 bytes of hex"],
     [{ memoType: "id" as const }, "a type with no memo"],
+    [{ memo: "18446744073709551616", memoType: "id" as const }, "an id above uint64"],
+    [{ memo: "ref" }, "the bare link reference"],
   ] as [Parameters<typeof refundMemo>[0], string][])("refuses %j (%s) with 400 invalid_memo", (input) => {
     try {
       refundMemo(input, "ref");

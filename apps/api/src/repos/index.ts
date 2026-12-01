@@ -44,7 +44,7 @@ import type {
   AssetRef,
   WithdrawTransfer,
 } from "@checkout/core";
-import { InvalidCursorError } from "@checkout/core";
+import { assertRefundTransition, InvalidCursorError } from "@checkout/core";
 import type { DB } from "../db/client";
 import {
   links,
@@ -401,6 +401,7 @@ function rowToRefund(row: typeof refunds.$inferSelect): Refund {
     amount: row.amount,
     asset: { code: row.assetCode, issuer: row.assetIssuer ?? null },
     status: row.status as RefundStatus,
+    unsignedTxHash: row.unsignedTxHash ?? null,
     txHash: row.txHash ?? null,
     failureReason: row.failureReason ?? null,
     createdAt: row.createdAt,
@@ -436,6 +437,7 @@ export class DrizzleRefundRepository implements RefundRepository {
       assetCode: refund.asset.code,
       assetIssuer: refund.asset.issuer,
       status: refund.status,
+      unsignedTxHash: refund.unsignedTxHash,
       txHash: refund.txHash,
       failureReason: refund.failureReason,
       createdAt: refund.createdAt,
@@ -454,13 +456,14 @@ export class DrizzleRefundRepository implements RefundRepository {
       INSERT INTO refunds (
         id, link_id, seller_id, payment_tx_hash, payment_operation_id, destination,
         destination_muxed_id, memo, memo_type, amount, asset_code, asset_issuer,
-        status, tx_hash, failure_reason, created_at, updated_at
+        status, unsigned_tx_hash, tx_hash, failure_reason, created_at, updated_at
       )
       SELECT
         ${refund.id}, ${refund.linkId}, ${refund.sellerId}, ${refund.paymentTxHash},
         ${refund.paymentOperationId}, ${refund.destination}, ${refund.destinationMuxedId},
         ${refund.memo}, ${refund.memoType}, ${refund.amount}, ${refund.asset.code},
-        ${refund.asset.issuer}, ${refund.status}, ${refund.txHash}, ${refund.failureReason},
+        ${refund.asset.issuer}, ${refund.status}, ${refund.unsignedTxHash}, ${refund.txHash},
+        ${refund.failureReason},
         ${refund.createdAt}, ${refund.updatedAt}
       WHERE (
         SELECT COALESCE(SUM(${REFUND_AMOUNT_STROOPS}), 0)
@@ -512,6 +515,26 @@ export class DrizzleRefundRepository implements RefundRepository {
     if (patch.failureReason !== undefined) set.failureReason = patch.failureReason;
     await this.db.update(refunds).set(set).where(eq(refunds.id, id));
     return this.findById(id);
+  }
+
+  /** One UPDATE with the old status in the WHERE clause: the status check and
+   *  the write are the same statement, so a writer working from a stale read
+   *  changes nothing. */
+  async transition(
+    id: string,
+    from: RefundStatus,
+    to: RefundStatus,
+    patch: Pick<RefundPatch, "txHash" | "failureReason"> = {},
+  ): Promise<boolean> {
+    assertRefundTransition(from, to);
+    const set: Partial<typeof refunds.$inferInsert> = { status: to, updatedAt: Date.now() };
+    if (patch.txHash !== undefined) set.txHash = patch.txHash;
+    if (patch.failureReason !== undefined) set.failureReason = patch.failureReason;
+    const result = await this.db
+      .update(refunds)
+      .set(set)
+      .where(and(eq(refunds.id, id), eq(refunds.status, from)));
+    return result.rowsAffected === 1;
   }
 }
 

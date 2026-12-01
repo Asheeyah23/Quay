@@ -63,6 +63,7 @@ import {
   resolveAsset,
   resolveRefundDestination,
   sendMaxFor,
+  splitMuxed,
   type PathQuote,
   type RefundDestination,
   type StellarConfig,
@@ -151,21 +152,44 @@ export interface PreparedRefund {
  * `refund <reference>` as text. Never the bare reference: that is what a
  * payment *to* the link carries, and a refund has to read as a refund in the
  * buyer's wallet history. References are 15 bytes, so the prefix fits in 28.
+ *
+ * `value` and `type` are what the refund row stores, so submit and confirmation
+ * can compare the ledger against it. They are canonical: an id without leading
+ * zeros, a hash as lowercase hex (Horizon reports hash memos in base64, and the
+ * comparison converts that to hex).
  */
-export function refundMemo(input: Pick<PrepareRefundInput, "memo" | "memoType">, reference: string): Memo {
+export function refundMemo(
+  input: Pick<PrepareRefundInput, "memo" | "memoType">,
+  reference: string,
+): { memo: Memo; value: string; type: RefundMemoType } {
   if (input.memo === undefined) {
     if (input.memoType !== undefined) throw new HttpError(400, "invalid_memo");
-    return Memo.text(`refund ${reference}`);
+    const value = `refund ${reference}`;
+    return { memo: Memo.text(value), value, type: "text" };
   }
+  const type = input.memoType ?? "text";
   try {
-    const type = input.memoType ?? "text";
-    if (type === "id") return Memo.id(input.memo);
-    if (type === "hash") return Memo.hash(input.memo);
-    if (input.memo.length === 0) throw new Error("empty");
-    return Memo.text(input.memo);
+    if (type === "id") {
+      const memo = Memo.id(input.memo);
+      return { memo, value: BigInt(input.memo).toString(), type };
+    }
+    if (type === "hash") {
+      const memo = Memo.hash(input.memo);
+      return { memo, value: input.memo.toLowerCase(), type };
+    }
+    if (input.memo.length === 0 || input.memo === reference) throw new Error("not a refund memo");
+    return { memo: Memo.text(input.memo), value: input.memo, type };
   } catch {
     throw new HttpError(400, "invalid_memo");
   }
+}
+
+/**
+ * Whether a `prepared` refund's transaction can no longer be submitted. Its
+ * time bounds are set from `createdAt`, so the row needs no expiry column.
+ */
+export function isPreparedRefundExpired(refund: Pick<Refund, "status" | "createdAt">, now: number): boolean {
+  return refund.status === "prepared" && refund.createdAt + REFUND_TX_TIMEOUT_S * 1000 <= now;
 }
 
 /** `<txHash>:<operationId>` as the preflight query names a recorded payment. */
@@ -1956,7 +1980,12 @@ export class LinkService {
    * `resolveRefundDestination` (issue 2.14): the M-address the buyer paid from
    * when there was one, else the G-address.
    */
-  async refundPreflight(linkId: string, paymentKey: string, amount: string): Promise<RefundPreflightResult> {
+  async refundPreflight(
+    linkId: string,
+    paymentKey: string,
+    amount: string,
+    now = Date.now(),
+  ): Promise<RefundPreflightResult> {
     const link = await this.deps.links.findById(linkId);
     if (!link) throw new HttpError(404, "not_found");
 
@@ -1968,6 +1997,7 @@ export class LinkService {
       (row) => row.txHash === paymentId.txHash && row.operationId === paymentId.operationId,
     );
     if (!payment) throw new HttpError(404, "not_found");
+    await this.expireUnsignedRefunds(payment.txHash, payment.operationId, now);
 
     const account = await this.loadRefundAccount(payment.payer);
     const resolution = resolveRefundDestination(
@@ -1978,26 +2008,39 @@ export class LinkService {
   }
 
   /**
-   * Marks every `prepared` refund of one payment whose transaction can no
-   * longer be submitted as `failed` (issue 4.59). A prepared refund reserves
-   * its amount (4.62); once its time bounds have passed nobody can sign it
-   * into the ledger, so the reservation is released. Called before anything
-   * works out what a payment has left.
+   * Marks each of these rows `failed` / `expired_unsigned` if it is a
+   * `prepared` refund whose transaction can no longer be submitted (issue
+   * 4.59), and returns the rows as they are now. A prepared refund reserves its
+   * amount (4.62), so every read that matters to a seller goes through here.
+   *
+   * The write is conditional on the row still being `prepared`: a submit that
+   * got there first is never overwritten.
    */
-  async expireUnsignedRefunds(paymentTxHash: string, paymentOperationId: string, now = Date.now()): Promise<Refund[]> {
+  async expireStaleRefunds(rows: readonly Refund[], now = Date.now()): Promise<Refund[]> {
     const refunds = this.deps.refunds;
-    if (!refunds) return [];
-    const rows = await refunds.listByPayment(paymentTxHash, paymentOperationId);
+    if (!refunds) return [...rows];
     const current: Refund[] = [];
     for (const row of rows) {
-      if (row.status === "prepared" && row.createdAt + REFUND_TX_TIMEOUT_S * 1000 <= now) {
-        const failed = await refunds.update(row.id, { status: "failed", failureReason: "expired_unsigned" });
-        current.push(failed ?? { ...row, status: "failed", failureReason: "expired_unsigned" });
-      } else {
+      if (!isPreparedRefundExpired(row, now)) {
         current.push(row);
+        continue;
+      }
+      const patch = { failureReason: "expired_unsigned" };
+      if (await refunds.transition(row.id, "prepared", "failed", patch)) {
+        current.push({ ...row, ...patch, status: "failed", updatedAt: now });
+      } else {
+        // Someone else moved it first; report what they wrote.
+        current.push((await refunds.findById(row.id)) ?? row);
       }
     }
     return current;
+  }
+
+  /** One payment's refunds, with the expired unsigned ones released. */
+  async expireUnsignedRefunds(paymentTxHash: string, paymentOperationId: string, now = Date.now()): Promise<Refund[]> {
+    const refunds = this.deps.refunds;
+    if (!refunds) return [];
+    return this.expireStaleRefunds(await refunds.listByPayment(paymentTxHash, paymentOperationId), now);
   }
 
   /**
@@ -2036,7 +2079,7 @@ export class LinkService {
     const canonical = normalizeAmount(amount);
 
     // Can the money land there, and does the account want a memo (4.63)?
-    const preflight = await this.refundPreflight(linkId, input.payment, canonical);
+    const preflight = await this.refundPreflight(linkId, input.payment, canonical, now);
     if (!preflight.ok) {
       throw new HttpError(422, "refund_destination_cannot_receive", { reason: preflight.reason, message: preflight.message });
     }
@@ -2051,19 +2094,37 @@ export class LinkService {
     // unreachable Horizon costs the payment nothing.
     const sequence = await this.loadAccountSequence(link.destination);
 
+    // Built before the claim, so the row is stored with the hash of exactly
+    // this transaction, and a build that fails reserves nothing.
+    const maxTime = Math.floor(now / 1000) + REFUND_TX_TIMEOUT_S;
+    const asset = link.asset.issuer === null ? Asset.native() : new Asset(link.asset.code, link.asset.issuer);
+    const tx = new TransactionBuilder(new Account(link.destination, sequence), {
+      fee: BASE_FEE,
+      networkPassphrase: this.deps.stellar.networkPassphrase,
+      // Fixed from `now`, so the row's expiry and the transaction's agree.
+      timebounds: { minTime: 0, maxTime },
+    })
+      .addOperation(Operation.payment({ destination: preflight.destination, asset, amount: canonical }))
+      .addMemo(memo.memo)
+      .build();
+
+    // A muxed destination is stored as its G-address and its id: the ledger
+    // reports them separately.
+    const destination = splitMuxed(preflight.destination);
     const refund: Refund = {
       id: newId("rfd"),
       linkId: link.id,
       sellerId: link.sellerId,
       paymentTxHash: payment.txHash,
       paymentOperationId: payment.operationId,
-      destination: preflight.destination,
-      destinationMuxedId: null,
-      memo: input.memo ?? null,
-      memoType: input.memo === undefined ? null : (input.memoType ?? "text"),
+      destination: destination.account,
+      destinationMuxedId: destination.muxedId,
+      memo: memo.value,
+      memoType: memo.type,
       amount: canonical,
       asset: link.asset,
       status: "prepared",
+      unsignedTxHash: tx.hash().toString("hex"),
       txHash: null,
       failureReason: null,
       createdAt: now,
@@ -2075,28 +2136,12 @@ export class LinkService {
       throw new HttpError(409, "refund_exceeds_refundable", { refundable: left });
     }
 
-    try {
-      const asset = link.asset.issuer === null ? Asset.native() : new Asset(link.asset.code, link.asset.issuer);
-      const tx = new TransactionBuilder(new Account(link.destination, sequence), {
-        fee: BASE_FEE,
-        networkPassphrase: this.deps.stellar.networkPassphrase,
-        // Fixed from `now`, so the row's expiry and the transaction's agree.
-        timebounds: { minTime: 0, maxTime: Math.floor(now / 1000) + REFUND_TX_TIMEOUT_S },
-      })
-        .addOperation(Operation.payment({ destination: preflight.destination, asset, amount: canonical }))
-        .addMemo(memo)
-        .build();
-      return {
-        refundId: refund.id,
-        xdr: tx.toXDR(),
-        networkPassphrase: this.deps.stellar.networkPassphrase,
-        expiresAt: new Date((Math.floor(now / 1000) + REFUND_TX_TIMEOUT_S) * 1000).toISOString(),
-      };
-    } catch (err) {
-      // Nothing was handed out to sign, so the reservation must not stand.
-      await refunds.update(refund.id, { status: "failed", failureReason: "build_failed" });
-      throw err;
-    }
+    return {
+      refundId: refund.id,
+      xdr: tx.toXDR(),
+      networkPassphrase: this.deps.stellar.networkPassphrase,
+      expiresAt: new Date(maxTime * 1000).toISOString(),
+    };
   }
 
   private async loadAccountSequence(accountId: string): Promise<string> {

@@ -118,6 +118,10 @@ export const refunds = sqliteTable("refunds", {
   assetIssuer: text("asset_issuer"), // null = native XLM
   /** prepared | submitted | confirmed | failed (REFUND_STATUSES). */
   status: text("status").notNull(),
+  /** Hash of the unsigned transaction handed to the seller to sign (issue
+   *  4.59). Signing does not change a transaction's hash, so 4.60 requires the
+   *  signed XDR to hash to this. */
+  unsignedTxHash: text("unsigned_tx_hash"),
   /** The refund transaction's hash; null until submitted. Unique when set. */
   txHash: text("tx_hash"),
   failureReason: text("failure_reason"),

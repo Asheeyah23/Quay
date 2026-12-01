@@ -16,6 +16,7 @@ import { buildAuthMiddleware, requireScope, type AuthVariables } from "../middle
 import { idempotency } from "../middleware/idempotency";
 import { getLogger } from "../request-context";
 import { env } from "../env";
+import { refundsGate } from "../middleware/refunds-gate";
 
 // The body of POST /links/:id/refunds (issue 4.59). The amount and the memo are
 // checked for meaning by the service; this only fixes the shape.
@@ -420,16 +421,14 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
     });
   });
 
+  // Every refund route mounts this first (issue 8.29): 501 while
+  // REFUNDS_ENABLED is off, before asking who is calling.
+  const refundsFlag = refundsGate(env.refundsEnabled);
+
   // Refund destination preflight (issue 4.63 / #534). Seller-only, same
   // ownership rule as cash-out: 404, not 403, when the link is missing or
   // belongs to someone else (issue #41).
-  //
-  // TODO(8.29): replace `refundsDisabledGate` with `refundsGate(env.refundsEnabled)`
-  // from `apps/api/src/middleware/refunds-gate.ts` once PR #579 lands
-  // (https://github.com/determined-001/Quay/pull/579). That PR owns the flag.
-  // TODO(4.59): `requireScope("refunds:initiate")` uses the scope stubbed in
-  // ALL_SCOPES for issue #535 (https://github.com/determined-001/Quay/issues/535).
-  app.get("/:id/refunds/preflight", refundsDisabledGate(), auth, requireScope("refunds:initiate"), async (ctx) => {
+  app.get("/:id/refunds/preflight", refundsFlag, auth, requireScope("refunds:initiate"), async (ctx) => {
     const linkId = ctx.req.param("id");
     const payment = ctx.req.query("payment");
     const amount = ctx.req.query("amount");
@@ -466,7 +465,7 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
   // Idempotency-Key gets the same refund back and reserves nothing twice.
   app.post(
     "/:id/refunds",
-    refundsDisabledGate(),
+    refundsFlag,
     strictRateLimit,
     auth,
     requireScope("refunds:initiate"),
@@ -517,21 +516,6 @@ export function linkRoutes(c: Container, strictRateLimit: MiddlewareHandler): Ho
   });
 
   return app;
-}
-
-/**
- * TODO(8.29): stand-in for `refundsGate` from PR #579
- * (https://github.com/determined-001/Quay/pull/579). Refunds stay off unless
- * REFUNDS_ENABLED is exactly "1" or "true" — the same two values that PR reads.
- * Anything else, including unset, is 501 `refunds_disabled`, and it is mounted
- * first so a disabled deployment does not ask for credentials.
- */
-function refundsDisabledGate(): MiddlewareHandler {
-  return async (ctx, next) => {
-    const raw = process.env.REFUNDS_ENABLED;
-    if (raw !== "1" && raw !== "true") return ctx.json({ error: "refunds_disabled" }, 501);
-    await next();
-  };
 }
 
 /**

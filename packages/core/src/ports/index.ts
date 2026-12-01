@@ -886,6 +886,19 @@ export interface RefundRepository {
   listByStatus(status: RefundStatus): Promise<Refund[]>;
   /** Applies the patch and bumps `updatedAt`; returns the updated refund, or null if unknown. */
   update(id: string, patch: RefundPatch): Promise<Refund | null>;
+  /**
+   * Atomically moves a refund from `from` to `to` and applies the patch, but
+   * only while its stored status is still `from`. Returns false when it had
+   * already moved (or is unknown), so two writers that read the same row, an
+   * expiry and a submit for example, cannot overwrite each other. Throws on a
+   * transition the refund state machine does not allow.
+   */
+  transition(
+    id: string,
+    from: RefundStatus,
+    to: RefundStatus,
+    patch?: Pick<RefundPatch, "txHash" | "failureReason">,
+  ): Promise<boolean>;
 }
 
 /**
