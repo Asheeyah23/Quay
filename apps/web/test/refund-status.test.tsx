@@ -65,6 +65,7 @@ function refund(over: Partial<Refund>): Refund {
     amount: "4.50",
     asset: { code: "USDC", issuer: "GISSUER" },
     status: "confirmed",
+    unsignedTxHash: null,
     txHash: "b".repeat(64),
     failureReason: null,
     createdAt: 1_700_000_100_000,

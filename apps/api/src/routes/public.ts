@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Container } from "../services/container";
 import { linkRefundSummary } from "@checkout/core";
 import { paidWithFor } from "../services/paid-with";
-import { refundsEnabled } from "./links";
+import { env } from "../env";
 
 export function publicRoutes(c: Container): Hono {
   const app = new Hono();
@@ -25,7 +25,7 @@ export function publicRoutes(c: Container): Hono {
     // its amount and transaction hash and nothing else, so the address it
     // was sent to never reaches a public page. Left out while refunds are off.
     let refundFields: { refundedAmount?: string; refunds?: Array<{ amount: string; txHash: string | null }> } = {};
-    if (refundsEnabled()) {
+    if (env.refundsEnabled) {
       const confirmed = (await c.refunds.listByLink(link.id))
         .filter((refund) => refund.status === "confirmed")
         .sort((a, b) => a.createdAt - b.createdAt);

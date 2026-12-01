@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import type { Refund, RefundStatus } from "@checkout/core";
+import { env } from "../../src/env";
 import { linkRoutes } from "../../src/routes/links";
 import { publicRoutes } from "../../src/routes/public";
 import { createTestContainer, type TestContainer } from "../setup";
@@ -16,7 +17,12 @@ let app: Hono;
 let token = "";
 let seq = 0;
 
-const previous = process.env.REFUNDS_ENABLED;
+const previous = env.refundsEnabled;
+
+/** The routes read env.refundsEnabled per request; how the string is parsed is refunds-flag.test.ts's job. */
+function setRefunds(on: boolean): void {
+  (env as { refundsEnabled: boolean }).refundsEnabled = on;
+}
 
 beforeAll(async () => {
   container = await createTestContainer();
@@ -26,10 +32,7 @@ beforeAll(async () => {
   token = await container.tokenFor(container.seller.id, container.seller.wallet);
 });
 
-afterEach(() => {
-  if (previous === undefined) delete process.env.REFUNDS_ENABLED;
-  else process.env.REFUNDS_ENABLED = previous;
-});
+afterEach(() => setRefunds(previous));
 
 afterAll(() => {
   container.client.close();
@@ -84,6 +87,7 @@ async function refund(
     amount,
     asset,
     status,
+    unsignedTxHash: null,
     txHash: status === "prepared" ? null : `tx_${id}`,
     failureReason: status === "failed" ? "tx_failed" : null,
     createdAt,
@@ -106,9 +110,8 @@ async function receipt(reference: string) {
 }
 
 describe("GET /links/:id/detail refunds (issue 5.45)", () => {
-  it.each([undefined, "0", "yes"])("has no refund fields when REFUNDS_ENABLED is %j", async (value) => {
-    if (value === undefined) delete process.env.REFUNDS_ENABLED;
-    else process.env.REFUNDS_ENABLED = value;
+  it("has no refund fields while refunds are off", async () => {
+    setRefunds(false);
     const paid = await paidLink();
     await refund(paid, "confirmed", "4.5", 2_000);
 
@@ -119,7 +122,7 @@ describe("GET /links/:id/detail refunds (issue 5.45)", () => {
   });
 
   it("lists every refund oldest first, with the totals", async () => {
-    process.env.REFUNDS_ENABLED = "1";
+    setRefunds(true);
     const paid = await paidLink();
     const failed = await refund(paid, "failed", "9", 4_000);
     const confirmed = await refund(paid, "confirmed", "4.5", 2_000);
@@ -134,7 +137,7 @@ describe("GET /links/:id/detail refunds (issue 5.45)", () => {
   });
 
   it("reports a link refunded in full, and an empty list for a link with no refunds", async () => {
-    process.env.REFUNDS_ENABLED = "true";
+    setRefunds(true);
     const full = await paidLink();
     await refund(full, "confirmed", "6", 2_000);
     await refund(full, "confirmed", "4", 3_000);
@@ -150,8 +153,21 @@ describe("GET /links/:id/detail refunds (issue 5.45)", () => {
     expect(body.refundSummary).toEqual({ refundedAmount: "0", pendingAmount: "0", fullyRefunded: false });
   });
 
+  it("does not show another seller's link, or its refunds", async () => {
+    setRefunds(true);
+    const paid = await paidLink();
+    await refund(paid, "confirmed", "4.5", 2_000);
+    const stranger = await container.sellers.createIfAbsent("GOTHERSELLERNOTOWNINGTHISLINK");
+    const other = await container.tokenFor(stranger.id, stranger.wallet);
+
+    const res = await app.request(`/links/${paid.link.id}/detail`, { headers: { authorization: `Bearer ${other}` } });
+
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain("tx_rfd_status");
+  });
+
   it("leaves the link's status as it was", async () => {
-    process.env.REFUNDS_ENABLED = "1";
+    setRefunds(true);
     const paid = await paidLink();
     await refund(paid, "confirmed", "10", 2_000);
     expect(((await detail(paid.link.id)).link as { status: string }).status).toBe("paid");
@@ -159,9 +175,8 @@ describe("GET /links/:id/detail refunds (issue 5.45)", () => {
 });
 
 describe("GET /r/:reference refunds (issue 5.45)", () => {
-  it.each([undefined, "0", "yes"])("has no refund fields when REFUNDS_ENABLED is %j", async (value) => {
-    if (value === undefined) delete process.env.REFUNDS_ENABLED;
-    else process.env.REFUNDS_ENABLED = value;
+  it("has no refund fields while refunds are off", async () => {
+    setRefunds(false);
     const paid = await paidLink();
     await refund(paid, "confirmed", "4.5", 2_000);
 
@@ -172,7 +187,7 @@ describe("GET /r/:reference refunds (issue 5.45)", () => {
   });
 
   it("shows only confirmed refunds, each as its amount and transaction hash", async () => {
-    process.env.REFUNDS_ENABLED = "1";
+    setRefunds(true);
     const paid = await paidLink();
     await refund(paid, "prepared", "1", 2_000);
     await refund(paid, "submitted", "1", 3_000);
@@ -190,7 +205,7 @@ describe("GET /r/:reference refunds (issue 5.45)", () => {
   });
 
   it("never includes the refund destination, or anything else of the refund row", async () => {
-    process.env.REFUNDS_ENABLED = "1";
+    setRefunds(true);
     const paid = await paidLink();
     // The buyer was refunded at an address that is not the one they paid from.
     const elsewhere = "GREFUNDDESTINATIONTHATMUSTSTAYPRIVATE";
@@ -210,7 +225,7 @@ describe("GET /r/:reference refunds (issue 5.45)", () => {
   });
 
   it("reports zero and an empty list for a receipt with no confirmed refund", async () => {
-    process.env.REFUNDS_ENABLED = "1";
+    setRefunds(true);
     const paid = await paidLink();
     await refund(paid, "submitted", "3", 2_000);
 

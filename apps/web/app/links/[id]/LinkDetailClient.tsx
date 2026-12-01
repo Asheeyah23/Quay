@@ -2,18 +2,22 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import type { LinkRefundSummary } from "@checkout/core";
 import {
   api,
   CheckoutError,
   type WebhookDelivery,
   type PaymentLink,
   type OfframpPollStatus,
-  type LinkRefundSummary,
   type Refund,
+  type RefundPayment,
 } from "../../../lib/api";
+import { hasRefundableAmount } from "../../../lib/refunds";
 import { TimelineClient, PendingTransferAction } from "./TimelineClient";
 import SessionGate from "../../components/SessionGate";
 import NetworkChip from "../../components/NetworkChip";
+import RefundSheet from "../../components/RefundSheet";
+import { REFUNDS_ENABLED } from "../../components/dashboard/config";
 import { addressUrl, explorerUrl } from "../../../lib/explorer";
 import { RefundBadge } from "../../components/dashboard/PaymentsView";
 
@@ -217,12 +221,15 @@ type DetailState =
       link: PaymentLink;
       deliveries: WebhookDelivery[];
       offrampPoll?: OfframpPollStatus | null;
+      /** Refunds of the link's payments, oldest first, and their totals (issue 5.45). */
       refunds?: Refund[];
-      refundSummary?: LinkRefundSummary;
+      refundSummary?: LinkRefundSummary | null;
+      payments?: RefundPayment[];
     };
 
 export function LinkDetailClient({ id }: { id: string }) {
   const [state, setState] = useState<DetailState>({ status: "loading" });
+  const [refundOpen, setRefundOpen] = useState(false);
 
   const loadDetail = useCallback(async () => {
     setState({ status: "loading" });
@@ -235,6 +242,7 @@ export function LinkDetailClient({ id }: { id: string }) {
         offrampPoll: detail.offrampPoll,
         refunds: detail.refunds,
         refundSummary: detail.refundSummary,
+        payments: detail.payments,
       });
     } catch (err) {
       if (err instanceof CheckoutError && err.status === 401) {
@@ -298,9 +306,10 @@ export function LinkDetailClient({ id }: { id: string }) {
     );
   }
 
-  const { link, deliveries, offrampPoll, refunds, refundSummary } = state;
+  const { link, deliveries, offrampPoll, refunds, refundSummary, payments } = state;
 
   const events = buildTimeline(link, deliveries, offrampPoll, refunds);
+  const canRefund = REFUNDS_ENABLED && hasRefundableAmount(link, refundSummary);
 
   return (
     <main className="shell">
@@ -327,6 +336,16 @@ export function LinkDetailClient({ id }: { id: string }) {
               {link.status.replace("offramp_", "off-ramp ").replace("_", " ")}
             </span>
             <RefundBadge summary={refundSummary} />
+            {canRefund && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                style={{ marginTop: 10 }}
+                onClick={() => setRefundOpen(true)}
+              >
+                Refund
+              </button>
+            )}
             <div className="tl-amount mono">
               {link.amount} {link.asset.code}
             </div>
@@ -508,6 +527,19 @@ export function LinkDetailClient({ id }: { id: string }) {
         </p>
         <TimelineClient linkId={link.id} reference={link.reference} />
       </section>
+
+      {REFUNDS_ENABLED && refundOpen && (
+        <RefundSheet
+          linkId={link.id}
+          linkDestination={link.destination}
+          asset={link.asset}
+          payments={payments}
+          onClose={() => {
+            setRefundOpen(false);
+            void loadDetail();
+          }}
+        />
+      )}
     </main>
   );
 }
