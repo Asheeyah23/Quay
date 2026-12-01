@@ -572,7 +572,7 @@ authenticated seller (returns 404 for links belonging to other sellers).
 created by mistake. No request body. Idempotent: cancelling a link that is
 already `cancelled` is a successful no-op and sends no second webhook. A
 cancelled link can no longer be paid; a payment that still arrives for it is
-recorded as `payment.unmatched` so the seller can refund the buyer out of band.
+recorded as `payment.unmatched`.
 Cancelling never reverses an on-chain payment.
 
 **200** — the updated link (same fields as `link` in `POST /links`, shortened here)
@@ -596,7 +596,7 @@ Fires the `link.cancelled` webhook.
 | `401` | `unauthorized` | No or invalid credential | Sign in again |
 | `403` | `missing_scope` | API key lacks `links:write` | Use a key with the scope |
 | `404` | `not_found` | Unknown link, or another seller's link | Check the id |
-| `409` | `Link cannot be cancelled (is "<status>")` | The state machine does not allow `cancelled` from the link's current status (for example `paid` or `offramp_pending`) | Refund out of band instead |
+| `409` | `Link cannot be cancelled (is "<status>")` | The state machine does not allow `cancelled` from the link's current status (for example `paid` or `offramp_pending`) | Refund the buyer out of band (or through [Refunds](#refunds) where they are enabled) |
 
 ---
 
@@ -787,6 +787,294 @@ are already the proof.)
 
 **404** — `{ "error": "not_found" }`: unknown reference, or the link is not
 settled.
+
+---
+
+## Refunds
+
+> **Status: implemented, off by default.**
+> Every refund route answers `501 refunds_disabled` while `REFUNDS_ENABLED` is
+> off, and it is off on every deployment. It stays off on mainnet until the
+> testnet end-to-end refund test ([#542](https://github.com/determined-001/Quay/issues/542))
+> passes and a refund signed in a real wallet has been checked by hand.
+
+For the merchant's guide (how to refund from the dashboard, why the wallet signs,
+and troubleshooting buyer accounts), see [`MERCHANT-REFUNDS.md`](MERCHANT-REFUNDS.md).
+
+> A refund here is you paying your buyer back. An anchor refund is the anchor returning a failed cash-out to you.
+
+A seller returns all or part of a payment to the buyer directly on Stellar. The
+API builds the unsigned transaction, the seller's own wallet signs it, and the
+API relays the signed envelope to Horizon. Quay never holds seller funds or
+secret keys.
+
+All refund routes require the `refunds:initiate` scope (a session token holds
+every scope). A link that does not exist and a link that belongs to another
+seller both answer `404 not_found`.
+
+When `REFUNDS_ENABLED` is on, `GET /links` and `GET /links/:id/detail` also carry
+a `refundSummary` for links that were paid, and the detail carries `payments`.
+
+### Feature flag
+
+`REFUNDS_ENABLED` (`1` or `true` turns it on) is read by the API; the dashboard
+has its own `NEXT_PUBLIC_REFUNDS_ENABLED`. Like `offramp_disabled`,
+`refunds_disabled` names a property of the deployment: do not retry it.
+
+### Refund lifecycle
+
+```
+prepared ──> submitted ──> confirmed
+    │            │
+    └────────────┴───────> failed
+```
+
+1. **`prepared`**: the amount is checked and reserved atomically, so two
+   requests cannot refund the same money, and an unsigned transaction valid for
+   300 seconds is returned.
+2. **`submitted`**: the signed transaction matched the prepared one. The status
+   changes before Horizon is called, so a lost reply can never lead to a second
+   refund.
+3. **`confirmed`**: the refund poller (every `REFUND_POLL_INTERVAL_MS`, default
+   15 seconds) found the transaction on the ledger paying the prepared
+   destination, asset, amount and memo.
+4. **`failed`**: the amount can be refunded again. `failureReason` is one of:
+   - `expired_unsigned`: not submitted within 300 seconds
+   - `insufficient_balance`, `missing_trustline`, `payment_rejected`: Horizon
+     rejected the submission
+   - a Horizon result code such as `op_underfunded`: the transaction is on the
+     ledger and failed
+   - `ledger_mismatch`: the transaction succeeded but does not match the prepared
+     refund; check the ledger before refunding again
+   - `not_found_on_ledger`: unknown to Horizon after at least 10 minutes, with
+     the ledger past the transaction's time bounds
+   - `missing_tx_hash`: a submitted refund with no hash to look up
+
+---
+
+## `GET /links/:id/payments`
+
+The payments a refund can be made against.
+
+**200**
+```json
+{
+  "payments": [
+    {
+      "linkId": "lnk_ueeh4nl1m1",
+      "txHash": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7",
+      "operationId": "10157597659137",
+      "payer": "GA2C5RFPE6GCKMY3US5PAB6UZLKIGAHWKXX2G65SPOD2VUQ22APC72XG",
+      "amount": "2",
+      "asset": { "code": "USDC", "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5" },
+      "ledger": 2365,
+      "createdAt": 1792938900000
+    }
+  ]
+}
+```
+`operationId` and `ledger` are `null` on rows recorded before they were stored.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid credential |
+| `403` | `missing_scope` | API key lacks `refunds:initiate` |
+| `404` | `not_found` | Unknown link, or another seller's link |
+| `501` | `refunds_disabled` | `REFUNDS_ENABLED` is off |
+
+---
+
+## `GET /links/:id/refunds/preflight`
+
+Whether the buyer's account can receive a refund, and where it would go, before
+anything is prepared.
+
+A payment recorded as coming from a muxed account (SEP-23 M-address) is refunded
+to that M-address, so a custodian can credit the right customer. Older payments
+without it return the G-address.
+
+**Query parameters**
+- `payment`: required, `<txHash>:<operationId>`.
+- `amount`: required decimal string, at most 7 decimals.
+
+**200**
+```json
+{
+  "ok": true,
+  "destination": "GA2C5RFPE6GCKMY3US5PAB6UZLKIGAHWKXX2G65SPOD2VUQ22APC72XG",
+  "memoRequired": false
+}
+```
+`memoRequired` is `true` when the account sets SEP-29 `config.memo_required`. The
+preflight still answers 200; `POST /links/:id/refunds` then needs the buyer's
+`memo`.
+
+**422**
+```json
+{
+  "error": "refund_destination_cannot_receive",
+  "reason": "no_trustline",
+  "message": "..."
+}
+```
+
+| Status | `error` | `reason` | When | What to do |
+| --- | --- | --- | --- | --- |
+| `400` | `invalid_query` | | `payment` or `amount` is missing | Send both |
+| `400` | `invalid_payment` | | `payment` is not `<txHash>:<operationId>` | Fix it |
+| `400` | `invalid_refund_amount` | | `amount` is not a positive Stellar amount | Fix it |
+| `401` | `unauthorized` | | Missing or invalid credential | Sign in again |
+| `403` | `missing_scope` | | API key lacks `refunds:initiate` | Use a key with the scope |
+| `404` | `not_found` | | Unknown link or payment | Check the ids |
+| `422` | `refund_destination_cannot_receive` | `account_not_found` | The buyer's account does not exist or was merged | Ask the buyer for help; this payment cannot be refunded to it |
+| `422` | `refund_destination_cannot_receive` | `no_trustline` | The account has no trustline for the asset | Ask the buyer to add it |
+| `422` | `refund_destination_cannot_receive` | `trustline_not_authorized` | The issuer has not authorized the trustline | The buyer must resolve it with the issuer |
+| `422` | `refund_destination_cannot_receive` | `trustline_limit_exceeded` | The trustline limit is too low | Ask the buyer to raise it |
+| `501` | `refunds_disabled` | | `REFUNDS_ENABLED` is off | Do not retry |
+
+---
+
+## `POST /links/:id/refunds`
+
+Prepares a refund: reserves the amount and returns an unsigned transaction for
+the seller's wallet. Strict-rate-limited. Supports
+[`Idempotency-Key`](#idempotency).
+
+The transaction has the seller's wallet as source, one `payment` of the link's
+asset to the preflight destination, and a 300-second time bound. Its memo is the
+buyer's, if given, otherwise `MEMO_TEXT` `refund <reference>`.
+
+**Request**
+```json
+{
+  "payment": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7:10157597659137",
+  "amount": "0.5",
+  "memo": "12345678",
+  "memoType": "id"
+}
+```
+- `payment`: required, `<txHash>:<operationId>`.
+- `amount`: required decimal string, at most 7 decimals.
+- `memo`: optional; required when the account requires one. It cannot equal the
+  link's reference.
+- `memoType`: `"text"` (default, up to 28 bytes), `"id"` or `"hash"` (64 hex
+  characters). Not allowed without `memo`.
+
+Unknown fields are refused.
+
+**201**
+```json
+{
+  "refundId": "rfd_k8s2n9f01x",
+  "xdr": "AAAAAgAAAAA...",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "expiresAt": 1792939257000
+}
+```
+`expiresAt` is epoch milliseconds, when the transaction's time bound ends.
+
+| Status | `error` | When | What to do |
+| --- | --- | --- | --- |
+| `400` | `invalid_body` | The body does not have the shape above (`issues` lists fields) | Fix the body |
+| `400` | `invalid_payment` | `payment` is not `<txHash>:<operationId>` | Fix it |
+| `400` | `invalid_memo` | The memo does not fit its type, or `memoType` came without `memo` | Fix the memo |
+| `400` | `invalid_refund_amount` | Not a positive amount with at most 7 decimals (`reason` says which) | Fix the amount |
+| `401` | `unauthorized` | Missing or invalid credential | Sign in again |
+| `403` | `missing_scope` | API key lacks `refunds:initiate` | Use a key with the scope |
+| `404` | `not_found` | Unknown link or payment | Check the ids |
+| `409` | `refund_exceeds_refundable` | More than the payment has left; `refundable` holds what is left | Ask for that or less |
+| `409` | `request_in_progress` | Another request with the same `Idempotency-Key` is running | Wait, retry with the same key |
+| `409` | `idempotency_key_reuse` | The key was used with a different body | Use a new key |
+| `422` | `refund_destination_cannot_receive` | The preflight fails, or a required memo is missing (`reason: "memo_required"`) | Follow the preflight table; send the buyer's memo |
+| `501` | `refunds_disabled` | `REFUNDS_ENABLED` is off | Do not retry |
+
+---
+
+## `POST /links/:id/refunds/:refundId/submit`
+
+Relays the seller-signed refund. Strict-rate-limited. The signed envelope must be
+the prepared transaction: one `payment` operation, the seller's wallet as source,
+the stored destination, asset, amount and memo, and the same transaction hash.
+
+**Request**
+```json
+{ "signedXdr": "AAAAAgAAAAA..." }
+```
+
+**200**: Horizon took it (`outcome: "submitted"`), or this exact transaction had
+already been submitted (`"replayed"`).
+```json
+{
+  "refund": { "id": "rfd_k8s2n9f01x", "status": "submitted", "...": "..." },
+  "txHash": "c458a2d169b183fe7d8e20e8b2649a3c94297a7e127395a1a1f33f81e8c159df",
+  "outcome": "submitted"
+}
+```
+
+**202**: same body with `outcome: "unknown"`. Horizon gave no definite answer
+(timeout, 5xx, `tx_bad_seq`). The transaction may still apply, so the refund
+stays `submitted` and the poller settles it from the ledger. **Do not prepare a
+second refund for the same money.**
+
+| Status | `error` | When | What to do |
+| --- | --- | --- | --- |
+| `400` | `invalid_body` | `signedXdr` is missing | Send it |
+| `400` | `malformed_xdr` | It does not parse | Send the signed envelope as base64 |
+| `400` | `fee_bump_not_supported` | A fee-bump envelope | Send a plain transaction |
+| `400` | `invalid_operations`, `source_mismatch`, `transaction_mismatch` | The envelope is not the prepared transaction (`field` names what differs) | Sign exactly the XDR that was returned |
+| `401` | `unauthorized` | Missing or invalid credential | Sign in again |
+| `403` | `missing_scope` | API key lacks `refunds:initiate` | Use a key with the scope |
+| `404` | `not_found` | Unknown link or refund | Check the ids |
+| `409` | `refund_expired` | Not submitted in time | Prepare a new refund |
+| `409` | `refund_not_prepared` | The refund already moved on (`status`, `failureReason`) | Read the refund list |
+| `409` | `payment_rejected` | Horizon rejected it (`reason`, `resultCodes`); the refund is `failed` | Fix the cause, prepare a new refund |
+| `501` | `refunds_disabled` | `REFUNDS_ENABLED` is off | Do not retry |
+
+---
+
+## `GET /links/:id/refunds`
+
+Every refund of the link, with totals. Reading releases unsigned refunds that
+have expired.
+
+**200**
+```json
+{
+  "refunds": [
+    {
+      "id": "rfd_k8s2n9f01x",
+      "linkId": "lnk_ueeh4nl1m1",
+      "sellerId": "sel_1",
+      "paymentTxHash": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7",
+      "paymentOperationId": "10157597659137",
+      "destination": "GA2C5RFPE6GCKMY3US5PAB6UZLKIGAHWKXX2G65SPOD2VUQ22APC72XG",
+      "destinationMuxedId": null,
+      "memo": "refund pl_m2o9yvvllj7x",
+      "memoType": "text",
+      "amount": "0.5",
+      "asset": { "code": "USDC", "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5" },
+      "status": "confirmed",
+      "unsignedTxHash": "c458a2d169b183fe7d8e20e8b2649a3c94297a7e127395a1a1f33f81e8c159df",
+      "txHash": "c458a2d169b183fe7d8e20e8b2649a3c94297a7e127395a1a1f33f81e8c159df",
+      "failureReason": null,
+      "createdAt": 1792938957657,
+      "updatedAt": 1792938965000
+    }
+  ],
+  "summary": { "refundedAmount": "0.5", "pendingAmount": "0", "fullyRefunded": false }
+}
+```
+- `summary.refundedAmount`: confirmed refunds.
+- `summary.pendingAmount`: refunds that are `prepared` or `submitted`.
+- `summary.fullyRefunded`: every payment on the link is refunded in full by
+  confirmed refunds.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid credential |
+| `403` | `missing_scope` | API key lacks `refunds:initiate` |
+| `404` | `not_found` | Unknown link, or another seller's link |
+| `501` | `refunds_disabled` | `REFUNDS_ENABLED` is off |
 
 ---
 
@@ -2137,6 +2425,57 @@ The `transfer` object contains the SEP-6 deposit instructions the seller's walle
     "overpaid": false
   },
   "id": "lnk_...",
+  "sentAt": "2026-06-19T12:00:00.000Z"
+}
+```
+
+#### Body for `link.refunded`
+Sent when a submitted refund is confirmed on the ledger (only while `REFUNDS_ENABLED` is on).
+```json
+{
+  "event": "link.refunded",
+  "data": {
+    "linkId": "lnk_ueeh4nl1m1",
+    "reference": "pl_m2o9yvvllj7x",
+    "status": "paid",
+    "amount": "2.00",
+    "paidAmount": "2.00",
+    "asset": { "code": "USDC", "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5" },
+    "txHash": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7",
+    "refundId": "rfd_k8s2n9f01x",
+    "refundAmount": "0.50",
+    "refundTxHash": "c458a2d169b183fe7d8e20e8b2649a3c94297a7e127395a1a1f33f81e8c159df",
+    "refundDestination": "GA2C5RFPE6GCKMY3US5PAB6UZLKIGAHWKXX2G65SPOD2VUQ22APC72XG",
+    "paymentTxHash": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7",
+    "refundedTotal": "0.50",
+    "fullyRefunded": false
+  },
+  "id": "lnk_ueeh4nl1m1",
+  "sentAt": "2026-06-19T12:00:00.000Z"
+}
+```
+`txHash` in the base payload remains the **payment** transaction hash so existing consumers
+are not misled; the refund transaction hash is provided in `refundTxHash`.
+
+#### Body for `refund.failed`
+Sent when a submitted refund fails, at submission or on the ledger. Unsigned `prepared` refunds that expire
+without being submitted do not fire this event.
+```json
+{
+  "event": "refund.failed",
+  "data": {
+    "linkId": "lnk_ueeh4nl1m1",
+    "reference": "pl_m2o9yvvllj7x",
+    "status": "paid",
+    "amount": "2.00",
+    "paidAmount": "2.00",
+    "asset": { "code": "USDC", "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5" },
+    "txHash": "b166269ace8a96efe8356f966141c2a11b65e9c0f997cb2ba8cf1517f6cc8ee7",
+    "refundId": "rfd_k8s2n9f01x",
+    "refundAmount": "0.50",
+    "reason": "payment_rejected"
+  },
+  "id": "lnk_ueeh4nl1m1",
   "sentAt": "2026-06-19T12:00:00.000Z"
 }
 ```
