@@ -38,6 +38,7 @@
 #                                        error naming the cause
 #   NEXT_PUBLIC_OFFRAMP_MODE=none        or the dashboard offers a cash-out the
 #                                        API answers 501 to
+#   NEXT_PUBLIC_INVOICES_ENABLED=false   keep false until 5.55 passes on testnet
 #   NEXT_PUBLIC_REFUNDS_ENABLED=false    refunds stay off until issue 5.46
 #                                        passes on testnet; the dashboard
 #                                        hides the refund UI
@@ -111,6 +112,10 @@ services:
       # cash-out on later is config rather than a migration.
       - key: OFFRAMP
         value: none
+
+      # Invoices feature flag (issue 8.31). Keep false on mainnet until end-to-end tests (issue 5.55) pass on testnet.
+      - key: INVOICES_ENABLED
+        value: "false"
 
       # Refunds stay OFF on mainnet until issue 5.46 passes end to end on
       # testnet. While this is 0 every refund route answers 501
